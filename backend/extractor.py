@@ -1,153 +1,144 @@
 """
 LLM-based structured clinical information extractor.
 
-Supports two backends (configured via the LLM_BACKEND env variable):
-  - "gemini" (default) -> uses the Gemini API
-  - "ollama"           -> uses a locally running Ollama instance
+Uses the Google Gemini API with generateContent and responseSchema
+for reliable structured JSON output.
 """
 
 from __future__ import annotations
 
 import json
-import os
+import random
 import re
+import time
 from typing import Any
 
 import httpx
+from pydantic import ValidationError
 
+from backend.constants import RESPONSE_SCHEMA, SYSTEM_PROMPT, USER_TEMPLATE
 from backend.models import ClinicalSummary
-
-DEFAULT_LLM_BACKEND = "gemini"
-DEFAULT_GEMINI_MODEL = "gemini-3-flash-preview"
-DEFAULT_OLLAMA_BASE_URL = "http://localhost:11434"
-DEFAULT_OLLAMA_MODEL = "llama3"
-
-
-def _get_llm_backend() -> str:
-    return os.getenv("LLM_BACKEND", DEFAULT_LLM_BACKEND).lower()
-
-
-def _get_gemini_api_key() -> str:
-    return os.getenv("GEMINI_API_KEY") or os.getenv("GOOGLE_API_KEY", "")
-
-
-def _get_gemini_model() -> str:
-    return os.getenv("GEMINI_MODEL", DEFAULT_GEMINI_MODEL)
-
-
-def _get_ollama_base_url() -> str:
-    return os.getenv("OLLAMA_BASE_URL", DEFAULT_OLLAMA_BASE_URL)
-
-
-def _get_ollama_model() -> str:
-    return os.getenv("OLLAMA_MODEL", DEFAULT_OLLAMA_MODEL)
-
+from backend.utils import _get_gemini_api_key, _get_gemini_model, _get_llm_backend
 
 LLM_BACKEND: str = _get_llm_backend()
 
-SYSTEM_PROMPT = """Du bist ein erfahrener medizinischer Dokumentationsassistent.
-Deine Aufgabe ist es, aus einem deutschen aerztlichen Diktat eine strukturierte
-klinische Zusammenfassung zu extrahieren.
+_GEMINI_TIMEOUT = httpx.Timeout(connect=15.0, read=180.0, write=30.0, pool=10.0)
+_RETRYABLE_STATUS_CODES = {429, 500, 502, 503, 504}
+_MAX_RETRIES = 5
+_BASE_BACKOFF_SECONDS = 2.0
+_MAX_BACKOFF_SECONDS = 90.0
+_PRIMARY_LIST_FIELDS = ("anamnese", "befunde", "diagnose", "procedere")
 
-Antworte AUSSCHLIESSLICH mit einem validen JSON-Objekt, kein Text davor oder danach,
-keine Markdown-Codebloecke. Das JSON muss exakt dieses Schema verwenden:
 
-{
-  "anamnese": ["<Beschwerde 1>", ...],
-  "befunde": ["<Befund 1>", ...],
-  "diagnose": ["<Diagnose 1>", ...],
-  "procedere": ["<Schritt 1>", ...],
-  "medikamente": ["<Medikament 1>", ...],
-  "notizen": "<sonstige Anmerkungen>"
-}
-
-Hinweise:
-- Extrahiere nur Informationen, die explizit im Diktat genannt werden.
-- Verwende medizinische Fachbegriffe so, wie sie im Diktat vorkommen.
-- Leere Arrays [] sind zulaessig, wenn eine Kategorie nicht vorkommt.
-- Wenn nichts genannt wird, nutze [] oder null passend zum Feld.
-- Schreibe vollstaendige, grammatikalisch korrekte Saetze oder praegnante Stichpunkte.
-"""
-
-USER_TEMPLATE = """Bitte extrahiere die strukturierten klinischen Informationen aus
-folgendem Transkript eines aerztlichen Diktats:
-
-<transkript>
-{transcription}
-</transkript>
-"""
-
-GEMINI_RESPONSE_SCHEMA = {
-    "type": "object",
-    "properties": {
-        "anamnese": {
-            "type": "array",
-            "items": {"type": "string"},
-        },
-        "befunde": {
-            "type": "array",
-            "items": {"type": "string"},
-        },
-        "diagnose": {
-            "type": "array",
-            "items": {"type": "string"},
-        },
-        "procedere": {
-            "type": "array",
-            "items": {"type": "string"},
-        },
-        "medikamente": {
-            "anyOf": [
-                {
-                    "type": "array",
-                    "items": {"type": "string"},
-                },
-                {"type": "null"},
-            ]
-        },
-        "notizen": {
-            "anyOf": [
-                {"type": "string"},
-                {"type": "null"},
-            ]
-        },
-    },
-    "required": [
-        "anamnese",
-        "befunde",
-        "diagnose",
-        "procedere",
-        "medikamente",
-        "notizen",
-    ],
-    "propertyOrdering": [
-        "anamnese",
-        "befunde",
-        "diagnose",
-        "procedere",
-        "medikamente",
-        "notizen",
-    ],
-}
-
+# ── JSON helpers ──────────────────────────────────────────────────────────────
 
 def _clean_json(raw: str) -> str:
-    """Strip optional markdown fences and leading/trailing whitespace."""
-    raw = raw.strip()
-    raw = re.sub(r"^```(?:json)?\s*", "", raw, flags=re.IGNORECASE)
-    raw = re.sub(r"\s*```$", "", raw)
-    return raw.strip()
+    """Strip optional markdown fences and surrounding whitespace."""
+    cleaned = raw.strip()
+    cleaned = re.sub(r"^```(?:json)?\s*", "", cleaned, flags=re.IGNORECASE)
+    cleaned = re.sub(r"\s*```$", "", cleaned)
+    return cleaned.strip()
 
 
 def _parse_clinical_summary(raw: str) -> tuple[ClinicalSummary, str]:
-    """
-    Parse the LLM output into a ClinicalSummary.
-
-    Returns the parsed model and the cleaned raw JSON string.
-    """
+    """Parse LLM output into a validated ClinicalSummary."""
     cleaned = _clean_json(raw)
+    if not cleaned:
+        raise ValueError("LLM returned an empty response.")
     data: dict[str, Any] = json.loads(cleaned)
-    return ClinicalSummary(**data), cleaned
+    return ClinicalSummary.model_validate(data), cleaned
+
+
+# ── Retry helpers ─────────────────────────────────────────────────────────────
+
+def _retry_wait_seconds(response: httpx.Response | None, attempt: int) -> float:
+    """Compute retry delay, honoring Retry-After when available."""
+    if response is not None:
+        retry_after = response.headers.get("Retry-After", "").strip()
+        if retry_after:
+            try:
+                return max(1.0, float(retry_after))
+            except ValueError:
+                pass
+    backoff = min(_MAX_BACKOFF_SECONDS, _BASE_BACKOFF_SECONDS * (2 ** attempt))
+    jitter = random.uniform(0.0, min(2.0, backoff * 0.25))
+    return backoff + jitter
+
+
+def _request_with_retries(
+    client: httpx.Client,
+    *,
+    method: str,
+    url: str,
+    model_name: str,
+    **kwargs: Any,
+) -> httpx.Response:
+    """Perform an HTTP request with bounded retries for transient errors."""
+    for attempt in range(_MAX_RETRIES):
+        try:
+            response = client.request(method, url, **kwargs)
+            response.raise_for_status()
+            return response
+        except httpx.HTTPStatusError as exc:
+            status = exc.response.status_code
+            if status in _RETRYABLE_STATUS_CODES and attempt < _MAX_RETRIES - 1:
+                time.sleep(_retry_wait_seconds(exc.response, attempt))
+                continue
+            if status == 429:
+                raise RuntimeError(
+                    f"Gemini model '{model_name}' hit rate limits after {_MAX_RETRIES} retries. "
+                    "Wait for quota reset or check https://aistudio.google.com for quota status."
+                ) from exc
+            preview = exc.response.text[:300].strip()
+            raise RuntimeError(
+                f"Gemini request failed with HTTP {status}. Response: {preview}"
+            ) from exc
+        except httpx.TransportError as exc:
+            if attempt < _MAX_RETRIES - 1:
+                time.sleep(_retry_wait_seconds(None, attempt))
+                continue
+            raise RuntimeError(
+                "Gemini request failed due to network errors. Check connectivity."
+            ) from exc
+    raise RuntimeError("Gemini request retries exhausted.")
+
+
+# ── Gemini API ────────────────────────────────────────────────────────────────
+
+def _build_gemini_payload(
+    *,
+    system_prompt: str,
+    user_prompt: str,
+    max_output_tokens: int,
+) -> dict[str, Any]:
+    return {
+        "systemInstruction": {"parts": [{"text": system_prompt}]},
+        "contents": [{"role": "user", "parts": [{"text": user_prompt}]}],
+        "generationConfig": {
+            "responseMimeType": "application/json",
+            "responseSchema": RESPONSE_SCHEMA,
+            "temperature": 0,
+            "maxOutputTokens": max_output_tokens,
+        },
+    }
+
+
+def _parse_gemini_response(data: dict[str, Any]) -> tuple[str, str]:
+    """Extract text and finish reason from a Gemini response dict."""
+    try:
+        candidate = data["candidates"][0]
+    except (KeyError, IndexError, TypeError) as exc:
+        raise ValueError("Gemini returned no candidates.") from exc
+
+    parts = candidate.get("content", {}).get("parts", [])
+    raw = "".join(
+        part["text"]
+        for part in parts
+        if isinstance(part, dict) and isinstance(part.get("text"), str)
+    ).strip()
+    if not raw:
+        raise ValueError("Gemini returned an empty response.")
+    return raw, str(candidate.get("finishReason", ""))
 
 
 def _call_gemini(
@@ -157,93 +148,54 @@ def _call_gemini(
     user_prompt: str,
     max_output_tokens: int,
 ) -> tuple[str, str]:
-    """Call Gemini and return (text, finish_reason)."""
-    payload = {
-        "systemInstruction": {
-            "parts": [{"text": system_prompt}],
-        },
-        "contents": [
-            {
-                "role": "user",
-                "parts": [
-                    {"text": user_prompt},
-                ],
-            }
-        ],
-        "generationConfig": {
-            "responseMimeType": "application/json",
-            "responseSchema": GEMINI_RESPONSE_SCHEMA,
-            "temperature": 0,
-            "maxOutputTokens": max_output_tokens,
-        },
-    }
-
-    with httpx.Client(timeout=120) as client:
-        response = client.post(
-            f"https://generativelanguage.googleapis.com/v1beta/models/{_get_gemini_model()}:generateContent",
-            headers={
-                "x-goog-api-key": api_key,
-                "Content-Type": "application/json",
-            },
+    """Call Gemini generateContent and return (raw JSON text, finish_reason)."""
+    model_name = _get_gemini_model()
+    url = (
+        "https://generativelanguage.googleapis.com/v1beta/models"
+        f"/{model_name}:generateContent"
+    )
+    payload = _build_gemini_payload(
+        system_prompt=system_prompt,
+        user_prompt=user_prompt,
+        max_output_tokens=max_output_tokens,
+    )
+    with httpx.Client(timeout=_GEMINI_TIMEOUT) as client:
+        response = _request_with_retries(
+            client,
+            method="POST",
+            url=url,
+            model_name=model_name,
+            headers={"x-goog-api-key": api_key, "Content-Type": "application/json"},
             json=payload,
         )
-        response.raise_for_status()
-
-    data = response.json()
-    try:
-        candidate = data["candidates"][0]
-        parts = candidate["content"]["parts"]
-    except (KeyError, IndexError, TypeError) as exc:
-        raise ValueError(
-            f"Gemini returned no candidate text: {data.get('promptFeedback', data)}"
-        ) from exc
-
-    raw = "\n".join(
-        part["text"]
-        for part in parts
-        if isinstance(part, dict) and isinstance(part.get("text"), str)
-    ).strip()
-    if not raw:
-        raise ValueError("Gemini returned an empty response.")
-    finish_reason = str(candidate.get("finishReason", ""))
-    return raw, finish_reason
+    return _parse_gemini_response(response.json())
 
 
-def _extract_via_gemini(transcription: str) -> tuple[ClinicalSummary, str]:
-    """Call the Gemini generateContent API and parse the response."""
-    api_key = _get_gemini_api_key()
-    if not api_key:
-        raise EnvironmentError(
-            "GEMINI_API_KEY or GOOGLE_API_KEY is not set. "
-            "Export it or switch to LLM_BACKEND=ollama."
-        )
+# ── Extraction logic ──────────────────────────────────────────────────────────
 
-    user_prompt = USER_TEMPLATE.format(transcription=transcription)
-    raw, finish_reason = _call_gemini(
-        api_key=api_key,
-        system_prompt=SYSTEM_PROMPT,
-        user_prompt=user_prompt,
-        max_output_tokens=4096,
-    )
+def _extraction_score(summary: ClinicalSummary) -> int:
+    """Count extracted data points across all fields."""
+    score = sum(len(getattr(summary, f)) for f in _PRIMARY_LIST_FIELDS)
+    score += len(summary.medikamente or [])
+    if summary.notizen:
+        score += 1
+    return score
 
-    # Retry once with a larger token budget when Gemini truncates.
-    if finish_reason == "MAX_TOKENS":
-        raw, _ = _call_gemini(
-            api_key=api_key,
-            system_prompt=SYSTEM_PROMPT,
-            user_prompt=user_prompt,
-            max_output_tokens=8192,
-        )
 
+def _looks_under_extracted(summary: ClinicalSummary, transcription: str) -> bool:
+    """Return True if the extraction looks suspiciously empty for a non-trivial transcript."""
+    return len(transcription.split()) >= 8 and _extraction_score(summary) <= 1
+
+
+def _parse_or_repair(*, api_key: str, raw: str) -> tuple[ClinicalSummary, str]:
+    """Parse Gemini JSON, falling back to a repair call on decode/validation errors."""
     try:
         return _parse_clinical_summary(raw)
-    except json.JSONDecodeError:
+    except (json.JSONDecodeError, ValidationError):
         repair_prompt = (
             "Der folgende JSON-Text ist ungueltig. "
             "Korrigiere ihn und gib nur ein valides JSON-Objekt im geforderten Schema aus.\n\n"
-            "<ungueltiges_json>\n"
-            f"{raw}\n"
-            "</ungueltiges_json>"
+            f"<ungueltiges_json>\n{raw}\n</ungueltiges_json>"
         )
         repaired_raw, _ = _call_gemini(
             api_key=api_key,
@@ -253,58 +205,64 @@ def _extract_via_gemini(transcription: str) -> tuple[ClinicalSummary, str]:
         )
         try:
             return _parse_clinical_summary(repaired_raw)
-        except json.JSONDecodeError as exc:
-            preview = _clean_json(repaired_raw)[:240]
+        except (json.JSONDecodeError, ValidationError) as exc:
             raise ValueError(
-                "Gemini returned invalid JSON after retry and repair. "
-                f"Preview: {preview}"
+                "Gemini returned invalid JSON after repair. "
+                f"Preview: {_clean_json(repaired_raw)[:240]}"
             ) from exc
 
 
-def _extract_via_ollama(transcription: str) -> tuple[ClinicalSummary, str]:
-    """Call a local Ollama instance and parse the response."""
-    payload = {
-        "model": _get_ollama_model(),
-        "system": SYSTEM_PROMPT,
-        "prompt": USER_TEMPLATE.format(transcription=transcription),
-        "stream": False,
-        "format": "json",
-    }
+def _extract_via_gemini(transcription: str) -> tuple[ClinicalSummary, str]:
+    api_key = _get_gemini_api_key()
+    if not api_key:
+        raise EnvironmentError("GEMINI_API_KEY is not set. Add it to your .env file.")
 
-    with httpx.Client(timeout=120) as client:
-        response = client.post(f"{_get_ollama_base_url()}/api/generate", json=payload)
-        response.raise_for_status()
+    user_prompt = USER_TEMPLATE.format(transcription=transcription)
+    raw, finish_reason = _call_gemini(
+        api_key=api_key,
+        system_prompt=SYSTEM_PROMPT,
+        user_prompt=user_prompt,
+        max_output_tokens=4096,
+    )
 
-    raw: str = response.json()["response"]
-    return _parse_clinical_summary(raw)
+    # Retry with a larger token budget if the response was truncated.
+    if finish_reason == "MAX_TOKENS":
+        raw, _ = _call_gemini(
+            api_key=api_key,
+            system_prompt=SYSTEM_PROMPT,
+            user_prompt=user_prompt,
+            max_output_tokens=8192,
+        )
 
+    summary, cleaned = _parse_or_repair(api_key=api_key, raw=raw)
+
+    # If the result looks too sparse, retry with a stricter prompt.
+    if _looks_under_extracted(summary, transcription):
+        retry_prompt = (
+            USER_TEMPLATE.format(transcription=transcription)
+            + "\n\nWichtig: Das erste Ergebnis war zu leer. "
+            "Ordne auch knappe Formulierungen konsequent den passenden Feldern zu."
+        )
+        retry_raw, _ = _call_gemini(
+            api_key=api_key,
+            system_prompt=SYSTEM_PROMPT,
+            user_prompt=retry_prompt,
+            max_output_tokens=4096,
+        )
+        retry_summary, retry_cleaned = _parse_or_repair(api_key=api_key, raw=retry_raw)
+        if _extraction_score(retry_summary) > _extraction_score(summary):
+            return retry_summary, retry_cleaned
+
+    return summary, cleaned
+
+
+# ── Public interface ──────────────────────────────────────────────────────────
 
 class ClinicalExtractor:
-    """
-    Extract a structured ClinicalSummary from a transcribed dictation.
-
-    Backend is selected via the LLM_BACKEND environment variable:
-    - "gemini" (default) - requires GEMINI_API_KEY or GOOGLE_API_KEY
-    - "ollama" - requires a running Ollama server
-    """
-
-    def __init__(self, backend: str = LLM_BACKEND) -> None:
-        self.backend = backend.lower()
-        if self.backend not in {"gemini", "ollama"}:
-            raise ValueError(
-                f"Unknown LLM_BACKEND '{self.backend}'. "
-                "Choose 'gemini' or 'ollama'."
-            )
+    """Extract a structured ClinicalSummary from a transcribed German medical dictation."""
 
     def extract(self, transcription: str) -> tuple[ClinicalSummary, str]:
-        """
-        Extract structured clinical data from transcription.
-
-        Returns the parsed Pydantic model and the raw JSON string from the LLM.
-        """
+        """Return the parsed ClinicalSummary and the raw JSON string from the LLM."""
         if not transcription.strip():
             raise ValueError("Transcription text is empty.")
-
-        if self.backend == "gemini":
-            return _extract_via_gemini(transcription)
-        return _extract_via_ollama(transcription)
+        return _extract_via_gemini(transcription)
