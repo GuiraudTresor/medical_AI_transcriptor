@@ -23,6 +23,7 @@ RUN uv pip install --system --no-cache \
 
 COPY backend ./backend
 COPY frontend ./frontend
+COPY .streamlit ./.streamlit
     
 ARG WHISPER_MODEL=small
 ARG PRELOAD_WHISPER_MODEL=0
