@@ -1,0 +1,13 @@
+services:
+  app:
+    build:
+      context: .
+    image: medical-ai-transcriptor
+    restart: unless-stopped
+    environment:
+      - LLM_BACKEND=gemini
+      - GEMINI_API_KEY=${GEMINI_API_KEY}
+      - GEMINI_MODEL=${GEMINI_MODEL:-gemini-3-flash-preview}
+      - WHISPER_MODEL=small
+    ports:
+      - "8501:8501"
